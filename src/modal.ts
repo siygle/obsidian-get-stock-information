@@ -1,4 +1,4 @@
-import { App, Modal, Setting } from "obsidian";
+import { type App, Modal, Setting } from "obsidian";
 
 export class InsertLinkModal extends Modal {
 	ticker: string;
@@ -8,7 +8,7 @@ export class InsertLinkModal extends Modal {
 	constructor(
 		app: App,
 		defaultTicker: string,
-		onSubmit: (ticker: string) => void
+		onSubmit: (ticker: string) => void,
 	) {
 		super(app);
 		this.ticker = defaultTicker;
@@ -23,7 +23,7 @@ export class InsertLinkModal extends Modal {
 		new Setting(contentEl).setName("Stock ticker").addText((text) =>
 			text.setValue(this.ticker).onChange((value) => {
 				this.ticker = value;
-			})
+			}),
 		);
 
 		new Setting(contentEl).addButton((btn) =>
@@ -33,12 +33,12 @@ export class InsertLinkModal extends Modal {
 				.onClick(() => {
 					this.close();
 					this.onSubmit(this.ticker);
-				})
+				}),
 		);
 	}
 
 	onClose() {
-		let { contentEl } = this;
+		const { contentEl } = this;
 		contentEl.empty();
 	}
 }
