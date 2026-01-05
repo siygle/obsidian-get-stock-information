@@ -1,11 +1,37 @@
 import * as http from "node:http";
 import * as https from "node:https";
 import { type Editor, Notice, Plugin } from "obsidian";
-import YahooFinance from "yahoo-finance2";
 import { InsertLinkModal } from "./modal";
 
-// Custom fetch implementation using Node.js https module to bypass CORS
-function nodeFetch(url: string, options: RequestInit = {}): Promise<Response> {
+interface YahooQuoteResult {
+	shortName?: string;
+	longName?: string;
+	currency?: string;
+	bid?: number;
+	ask?: number;
+	marketCap?: number;
+	regularMarketPreviousClose?: number;
+	regularMarketVolume?: number;
+	fiftyTwoWeekHigh?: number;
+	fiftyTwoWeekLow?: number;
+	regularMarketDayHigh?: number;
+	regularMarketDayLow?: number;
+	regularMarketTime?: number;
+}
+
+// Simple HTTP request helper using Node.js https module
+function httpsRequest(
+	url: string,
+	options: {
+		method?: string;
+		headers?: Record<string, string>;
+		body?: string;
+	} = {},
+): Promise<{
+	status: number;
+	headers: http.IncomingHttpHeaders;
+	body: string;
+}> {
 	return new Promise((resolve, reject) => {
 		const parsedUrl = new URL(url);
 		const isHttps = parsedUrl.protocol === "https:";
@@ -16,7 +42,12 @@ function nodeFetch(url: string, options: RequestInit = {}): Promise<Response> {
 			port: parsedUrl.port || (isHttps ? 443 : 80),
 			path: parsedUrl.pathname + parsedUrl.search,
 			method: options.method || "GET",
-			headers: (options.headers as Record<string, string>) || {},
+			headers: {
+				"User-Agent":
+					"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+				Accept: "*/*",
+				...options.headers,
+			},
 		};
 
 		const req = httpModule.request(
@@ -27,29 +58,11 @@ function nodeFetch(url: string, options: RequestInit = {}): Promise<Response> {
 				res.on("data", (chunk: Buffer) => chunks.push(chunk));
 				res.on("end", () => {
 					const body = Buffer.concat(chunks).toString("utf-8");
-
-					// Create a Response-like object
-					const response = {
-						ok: res.statusCode
-							? res.statusCode >= 200 && res.statusCode < 300
-							: false,
+					resolve({
 						status: res.statusCode || 0,
-						statusText: res.statusMessage || "",
-						headers: {
-							get: (name: string) => {
-								const value = res.headers[name.toLowerCase()];
-								return Array.isArray(value) ? value[0] : value || null;
-							},
-							getSetCookie: () => {
-								const cookies = res.headers["set-cookie"];
-								return cookies || [];
-							},
-						},
-						text: async () => body,
-						json: async () => JSON.parse(body),
-					};
-
-					resolve(response as unknown as Response);
+						headers: res.headers,
+						body,
+					});
 				});
 			},
 		);
@@ -64,16 +77,129 @@ function nodeFetch(url: string, options: RequestInit = {}): Promise<Response> {
 	});
 }
 
-const yahooFinance = new YahooFinance({
-	suppressNotices: ["yahooSurvey"],
-	fetch: nodeFetch as unknown as typeof fetch,
-});
+// Yahoo Finance authentication state
+let cachedCrumb: string | null = null;
+let cachedCookies: string | null = null;
+
+async function getYahooCrumbAndCookies(): Promise<{
+	crumb: string;
+	cookies: string;
+} | null> {
+	if (cachedCrumb && cachedCookies) {
+		return { crumb: cachedCrumb, cookies: cachedCookies };
+	}
+
+	try {
+		// Step 1: Visit Yahoo Finance to get cookies
+		const initialResponse = await httpsRequest(
+			"https://finance.yahoo.com/quote/AAPL",
+			{
+				headers: {
+					Accept: "text/html,application/xhtml+xml,application/xml",
+				},
+			},
+		);
+
+		// Extract cookies from response headers
+		const setCookieHeader = initialResponse.headers["set-cookie"];
+		let cookies = "";
+		if (setCookieHeader) {
+			const cookieArray = Array.isArray(setCookieHeader)
+				? setCookieHeader
+				: [setCookieHeader];
+			cookies = cookieArray.map((c) => c.split(";")[0]).join("; ");
+		}
+
+		if (!cookies) {
+			console.error("No cookies received from Yahoo");
+			return null;
+		}
+
+		// Step 2: Get crumb using the cookies
+		const crumbResponse = await httpsRequest(
+			"https://query1.finance.yahoo.com/v1/test/getcrumb",
+			{
+				headers: {
+					Cookie: cookies,
+					Origin: "https://finance.yahoo.com",
+					Referer: "https://finance.yahoo.com/quote/AAPL",
+				},
+			},
+		);
+
+		const crumb = crumbResponse.body;
+		if (!crumb || crumbResponse.status !== 200) {
+			console.error("No crumb received from Yahoo");
+			return null;
+		}
+
+		// Cache the values
+		cachedCrumb = crumb;
+		cachedCookies = cookies;
+
+		return { crumb, cookies };
+	} catch (e) {
+		console.error("Failed to get Yahoo auth:", e);
+		return null;
+	}
+}
+
+// Clear cached auth (useful if requests start failing)
+function clearYahooAuth() {
+	cachedCrumb = null;
+	cachedCookies = null;
+}
+
+async function getQuote(ticker: string): Promise<YahooQuoteResult | null> {
+	try {
+		// Get authentication credentials
+		const auth = await getYahooCrumbAndCookies();
+		if (!auth) {
+			console.error("Failed to get Yahoo authentication");
+			return null;
+		}
+
+		const url = `https://query1.finance.yahoo.com/v7/finance/quote?symbols=${encodeURIComponent(ticker)}&crumb=${encodeURIComponent(auth.crumb)}`;
+		const response = await httpsRequest(url, {
+			headers: {
+				Accept: "application/json",
+				Cookie: auth.cookies,
+				Origin: "https://finance.yahoo.com",
+				Referer: "https://finance.yahoo.com",
+			},
+		});
+
+		if (response.status !== 200) {
+			console.error("Yahoo API error:", response.status);
+			// Clear auth cache on error in case credentials expired
+			clearYahooAuth();
+			return null;
+		}
+
+		const data = JSON.parse(response.body);
+		if (data?.quoteResponse?.result?.[0]) {
+			return data.quoteResponse.result[0] as YahooQuoteResult;
+		}
+
+		// If we get an auth error, clear cache
+		if (data?.quoteResponse?.error) {
+			console.error("Yahoo API error:", data.quoteResponse.error);
+			clearYahooAuth();
+		}
+
+		return null;
+	} catch (e) {
+		console.error("An error occurred:", e);
+		clearYahooAuth();
+		return null;
+	}
+}
+
 export default class StockInfoPlugin extends Plugin {
 	async onload() {
 		console.log("reloaded");
 
 		// Add command to Obsidian quick tasks
-
 		this.addCommand({
 			id: "insert-stock-info",
 			name: "Insert stock info",
@@ -96,26 +222,15 @@ export default class StockInfoPlugin extends Plugin {
 						new Notice("Error: couldn't retrieve stock information", 15000);
 					};
 
-					// function to call current stock prices using yahoo-finance2
-					async function callCurrentPrices(ticker: string) {
-						try {
-							return await yahooFinance.quote(ticker);
-						} catch (e) {
-							console.error("An error occurred:", e);
-							new Notice("Error: couldn't retrieve stock information", 15000);
-							return null;
-						}
-					}
-
 					// await the results of the async call
-					const quote = await callCurrentPrices(ticker);
+					const quote = await getQuote(ticker);
 
 					// check the API sent back something
 					if (quote) {
 						// create object to store stock return values
 						const stock: { [key: string]: number | string | null } = {};
 
-						// Extract data from yahoo-finance2 response
+						// Extract data from response
 						stock.name = quote.shortName ?? quote.longName ?? null;
 						stock.currency = quote.currency ?? null;
 						stock.bid = quote.bid ?? null;
@@ -174,7 +289,7 @@ export default class StockInfoPlugin extends Plugin {
 						if (stock.updated)
 							output +=
 								"\n>\n><small>*" +
-								new Date(stock.updated as string | number) +
+								new Date((stock.updated as number) * 1000) +
 								"*</small>";
 
 						editor.replaceSelection(`${output}\n\n`);
